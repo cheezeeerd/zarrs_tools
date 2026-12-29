@@ -11,7 +11,7 @@ use std::{
     ops::Deref,
     str::FromStr,
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use progress::{Progress, ProgressCallback};
@@ -26,10 +26,10 @@ use zarrs::{
     array::{
         chunk_grid::RegularBoundedChunkGrid,
         codec::{BytesCodec, Crc32cCodec, ShardingCodec, ShardingIndexLocation},
-        data_type, Array, ArrayBuilder, ArrayCodecTraits, ArrayError, ArrayIndicesTinyVec,
-        ArrayShardedExt, ArraySubset, ArrayToBytesCodecTraits, ChunkGridTraitsIterators,
-        ChunkShape, Codec, CodecChain, CodecMetadataOptions, CodecOptions, DataType, DimensionName,
-        FillValue, RecommendedConcurrency,
+        data_type, Array, ArrayBuilder, ArrayBytes, ArrayCodecTraits, ArrayIndicesTinyVec,
+        ArrayShardedExt, ArraySubset, ArrayToBytesCodecTraits, ChunkGridTraits,
+        ChunkGridTraitsIterators, ChunkShape, Codec, CodecChain, CodecMetadataOptions,
+        CodecOptions, DataType, DimensionName, FillValue, RecommendedConcurrency,
     },
     config::global_config,
     metadata::{v3::MetadataV3, FillValueMetadata},
@@ -728,23 +728,6 @@ pub enum CacheSize {
     ChunksPerThread(u64),
 }
 
-fn convert_and_store_subset(
-    array_in: &Arc<Array<dyn ReadableStorageTraits>>,
-    array_out: &Array<dyn ReadableWritableListableStorageTraits>,
-    subset: &ArraySubset,
-    progress: &Progress,
-    bytes_decoded: &Mutex<usize>,
-) -> anyhow::Result<()> {
-    let bytes_size = subset.num_elements_usize() * array_in.data_type().fixed_size().unwrap();
-
-    let timing =
-        type_dispatch::retrieve_and_store_converting(array_in.as_ref(), array_out, subset)?;
-    progress.add_conversion_timing(timing);
-
-    *bytes_decoded.lock().unwrap() += bytes_size;
-    Ok(())
-}
-
 pub fn do_reencode(
     array_in: Arc<Array<dyn ReadableStorageTraits>>,
     array_out: &Array<dyn ReadableWritableListableStorageTraits>,
@@ -820,107 +803,113 @@ pub fn do_reencode(
     } else {
         chunks.num_elements()
     };
-    let num_iterations = usize::try_from(num_iterations).unwrap();
+    // Check completed shards independently of the write offsets and include
+    // these reads in the progress bar. Keep each read at most one write in size.
+    let validation_grid = write_shape
+        .as_ref()
+        .filter(|_| validate)
+        .map(|shape| {
+            let shape = std::iter::zip(shape, &chunk_shape)
+                .map(|(&w, &c)| w.min(c))
+                .collect();
+            RegularBoundedChunkGrid::new(array_out.shape().to_vec(), shape)
+        })
+        .transpose()?;
+    let validation_steps = validation_grid
+        .as_ref()
+        .map_or(0, |grid| grid.grid_shape().iter().product::<u64>());
+    let progress = Progress::new(
+        usize::try_from(num_iterations + validation_steps)?,
+        progress_callback,
+    );
 
-    let progress = Progress::new(num_iterations, progress_callback);
-
-    let retrieve_array_subset = |subset: &ArraySubset| {
-        if let Some(cache) = &cache {
-            Ok(Arc::unwrap_or_clone(
-                cache.retrieve_array_subset_bytes(subset, &codec_options)?,
-            ))
-        } else {
-            array_in.retrieve_array_subset_opt(subset, &codec_options)
+    let convert = array_in.data_type() != array_out.data_type();
+    let retrieve = |subset: &ArraySubset| {
+        if convert {
+            return type_dispatch::retrieve_converted(
+                array_in.as_ref(),
+                array_out.data_type(),
+                subset,
+            );
         }
+        let start = Instant::now();
+        let bytes = if let Some(cache) = &cache {
+            Arc::unwrap_or_clone(cache.retrieve_array_subset_bytes(subset, &codec_options)?)
+        } else {
+            array_in.retrieve_array_subset_opt(subset, &codec_options)?
+        };
+        Ok((
+            bytes,
+            type_dispatch::RetrieveTiming {
+                read: start.elapsed(),
+                ..Default::default()
+            },
+        ))
     };
 
-    let indices = chunks.indices();
-    if array_in.data_type() == array_out.data_type() {
-        indices
-            .into_par_iter()
-            .concurrent_limit(chunks_concurrent_limit)
-            .try_for_each(|chunk_indices: ArrayIndicesTinyVec| {
-                let chunk_subset = array_out.chunk_subset(&chunk_indices).unwrap();
-                if let Some(write_shape) = &write_shape {
-                    let write_grid = RegularBoundedChunkGrid::new(
-                        chunk_subset.shape().to_vec(),
-                        write_shape.clone(),
-                    )?;
-                    for write in write_grid.iter_chunk_subsets() {
-                        let chunk_subset_write = write.offset(chunk_subset.start())?;
-                        let bytes = progress.read(|| retrieve_array_subset(&chunk_subset_write))?;
-                        *bytes_decoded.lock().unwrap() += bytes.size();
-                        progress.write(|| {
-                            array_out.store_array_subset_opt(
-                                &chunk_subset_write,
-                                bytes,
-                                &codec_options,
-                            )
-                        })?;
-                        progress.next();
-                    }
-                } else {
-                    let bytes = progress.read(|| retrieve_array_subset(&chunk_subset))?;
-                    *bytes_decoded.lock().unwrap() += bytes.size();
+    let check = |subset: &ArraySubset, expected: ArrayBytes| -> anyhow::Result<()> {
+        let actual: ArrayBytes = array_out.retrieve_array_subset_opt(subset, &codec_options)?;
+        anyhow::ensure!(expected == actual, "Data differs in region: {subset}");
+        Ok(())
+    };
 
-                    if validate {
-                        progress.write(|| {
-                            array_out.store_chunk_opt(&chunk_indices, bytes.clone(), &codec_options)
-                        })?;
-                        let bytes_out = array_out
-                            .retrieve_chunk_opt(&chunk_indices, &codec_options)
-                            .unwrap();
-                        assert!(bytes == bytes_out);
-                        // let bytes_in = array_in
-                        //     .retrieve_array_subset_opt(&chunk_subset, &codec_options)
-                        //     .unwrap();
-                        // assert!(bytes_in == bytes_out);
+    chunks
+        .indices()
+        .into_par_iter()
+        .concurrent_limit(chunks_concurrent_limit)
+        .try_for_each(|chunk_indices: ArrayIndicesTinyVec| -> anyhow::Result<()> {
+            let chunk_subset = array_out.chunk_subset(&chunk_indices)?;
+            let write = |subset: &ArraySubset| -> anyhow::Result<()> {
+                let (bytes, timing) = retrieve(subset)?;
+                progress.add_retrieve_timing(timing);
+                *bytes_decoded.lock().unwrap() += if convert {
+                    subset.num_elements_usize() * array_in.data_type().fixed_size().unwrap()
+                } else {
+                    bytes.size()
+                };
+                let expected = (validate && write_shape.is_none()).then(|| bytes.clone());
+                progress.write(|| {
+                    if convert {
+                        array_out.store_array_subset(subset, bytes)
+                    } else if write_shape.is_some() {
+                        array_out.store_array_subset_opt(subset, bytes, &codec_options)
                     } else {
-                        progress.write(|| {
-                            array_out.store_chunk_opt(&chunk_indices, bytes, &codec_options)
-                        })?;
+                        array_out.store_chunk_opt(&chunk_indices, bytes, &codec_options)
                     }
-                    progress.next();
+                })?;
+                if let Some(expected) = expected {
+                    check(subset, expected)?;
                 }
-                Ok::<_, ArrayError>(())
-            })?;
-    } else {
-        // Data type conversion required
-        let convert_data = |chunk_indices: ArrayIndicesTinyVec| {
-            let chunk_subset = array_out.chunk_subset(&chunk_indices).unwrap();
+                progress.next();
+                Ok(())
+            };
             if let Some(write_shape) = &write_shape {
                 let write_grid = RegularBoundedChunkGrid::new(
                     chunk_subset.shape().to_vec(),
                     write_shape.clone(),
                 )?;
-                for write in write_grid.iter_chunk_subsets() {
-                    let chunk_subset_write = write.offset(chunk_subset.start())?;
-                    convert_and_store_subset(
-                        &array_in,
-                        array_out,
-                        &chunk_subset_write,
-                        &progress,
-                        &bytes_decoded,
-                    )?;
-                    progress.next();
+                for part in write_grid.iter_chunk_subsets() {
+                    write(&part.offset(chunk_subset.start())?)?;
                 }
             } else {
-                convert_and_store_subset(
-                    &array_in,
-                    array_out,
-                    &chunk_subset,
-                    &progress,
-                    &bytes_decoded,
-                )?;
-                progress.next();
+                write(&chunk_subset)?;
             }
-            Ok::<_, anyhow::Error>(())
-        };
+            Ok(())
+        })?;
 
-        indices
+    if let Some(grid) = validation_grid {
+        // A later partial write can also affect an earlier part of a shard.
+        ArraySubset::new_with_shape(grid.grid_shape().to_vec())
+            .indices()
             .into_par_iter()
             .concurrent_limit(chunks_concurrent_limit)
-            .try_for_each(convert_data)?;
+            .try_for_each(|indices: ArrayIndicesTinyVec| -> anyhow::Result<()> {
+                let subset = grid.subset(&indices)?.expect("in-bounds grid indices");
+                let (expected, _) = retrieve(&subset)?;
+                check(&subset, expected)?;
+                progress.next();
+                Ok(())
+            })?;
     }
 
     let duration = start.elapsed().unwrap().as_secs_f32();
@@ -1053,7 +1042,8 @@ mod tests {
                 .build(store, "/")?;
             // Two rows of four writes per shard. The second row must stop at the shard boundary.
             let writes = [4, 2].map(|n| NonZeroU64::new(n).unwrap()).to_vec();
-            let progress = ProgressCallback::new(&|stats| assert_eq!(stats.num_steps, 32));
+            // 32 writes plus 3 x 8 readbacks over the logical array.
+            let progress = ProgressCallback::new(&|stats| assert_eq!(stats.num_steps, 56));
             do_reencode(
                 input.clone(),
                 &output,
@@ -1065,6 +1055,74 @@ mod tests {
             )?;
             let (actual, _) = type_dispatch::retrieve_as::<u16, _>(&output, &output.subset_all())?;
             assert_eq!(actual, values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_final_shard_contents() -> anyhow::Result<()> {
+        let store = Arc::new(MemoryStore::new());
+        let input = ArrayBuilder::new(vec![8], vec![2], data_type::uint16(), 0u16)
+            .build(store.clone(), "/")?;
+        input.store_array_subset(&input.subset_all(), vec![1u16; 8])?;
+        let input = Arc::new(input.with_storage(store as ReadableStorage));
+
+        for (dtype, fill) in [
+            (data_type::uint16(), FillValue::from(0u16)),
+            (data_type::uint32(), FillValue::from(0u32)),
+        ] {
+            let sharding = ShardingCodecBuilder::new(vec![NonZeroU64::new(2).unwrap()], &dtype);
+            let store: ReadableWritableListableStorage = Arc::new(MemoryStore::new());
+            let output = ArrayBuilder::new(vec![8], vec![4], dtype, fill)
+                .array_to_bytes_codec(sharding.build_arc())
+                .build(store, "/")?;
+            // Simulate an earlier shard being lost as the final write completes.
+            let lose_shard = |stats: progress::ProgressStats| {
+                if stats.step == 4 {
+                    output.erase_chunk(&[0]).unwrap();
+                }
+            };
+            let err = do_reencode(
+                input.clone(),
+                &output,
+                true,
+                Some(1),
+                &ProgressCallback::new(&lose_shard),
+                CacheSize::None,
+                Some(vec![NonZeroU64::new(2).unwrap()]),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("[0..2]"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_converted_chunk() -> anyhow::Result<()> {
+        use zarrs::storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
+
+        let store = Arc::new(MemoryStore::new());
+        let input = ArrayBuilder::new(vec![3], vec![3], data_type::uint16(), 0u16)
+            .build(store.clone(), "/")?;
+        input.store_chunk(&[0], vec![7u16, 256, 257])?;
+        let input = Arc::new(input.with_storage(store as ReadableStorage));
+        for validate in [false, true] {
+            let store = Arc::new(PerformanceMetricsStorageAdapter::new(Arc::new(
+                MemoryStore::new(),
+            )));
+            let output = ArrayBuilder::new(vec![3], vec![3], data_type::uint8(), 0u8)
+                .build(store.clone() as ReadableWritableListableStorage, "/")?;
+            do_reencode(
+                input.clone(),
+                &output,
+                validate,
+                None,
+                &ProgressCallback::new(&|_| {}),
+                CacheSize::None,
+                None,
+            )?;
+            assert_eq!(store.bytes_read() > 0, validate);
+            assert_eq!(output.retrieve_chunk::<Vec<u8>>(&[0])?, [7, 0, 1]);
         }
         Ok(())
     }
