@@ -671,6 +671,21 @@ pub fn get_array_builder_reencode<TStorage: ?Sized>(
         array.data_type().clone()
     };
 
+    // A single-byte input may omit endianness. When widening it, supply the
+    // default byte order only if neither the input nor the user specified one.
+    let array_to_bytes_codec = if encoding_args.array_to_bytes_codec.is_none()
+        && array.data_type().fixed_size() == Some(1)
+        && data_type.fixed_size().is_some_and(|size| size > 1)
+        && array_to_bytes_codec.as_any().is::<BytesCodec>()
+        && array_to_bytes_codec
+            .configuration_v3(&CodecMetadataOptions::default())
+            .is_some_and(|config| !config.contains_key("endian"))
+    {
+        Arc::<BytesCodec>::default()
+    } else {
+        array_to_bytes_codec
+    };
+
     if let Some(dimension_names) = encoding_args.dimension_names.clone() {
         // TODO: Remove clone with zarrs 0.15.1+
         array_builder.dimension_names(dimension_names.into());
