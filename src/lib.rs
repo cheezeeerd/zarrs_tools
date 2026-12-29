@@ -961,6 +961,12 @@ fn convert_fill_value(
     macro_rules! apply_inner {
         ( $type_in:ty, [$( ( $dt_type_out:ty, $type_out:ty ) ),* ]) => {
             {
+                if data_type_out.is::<data_type::BoolDataType>() {
+                    let input = <$type_in>::from_ne_bytes(
+                        fill_value_in.as_ne_bytes().try_into().unwrap()
+                    );
+                    FillValue::from(type_dispatch::as_bool(input))
+                } else
                 $(if data_type_out.is::<$dt_type_out>() { convert!($type_in, $type_out) } else)*
                 { panic!("Unsupported output data type: {:?}", data_type_out) }
             }
@@ -971,7 +977,6 @@ fn convert_fill_value(
             {
                 $(if data_type_in.is::<$dt_type_in>() {
                     apply_inner!($type_in, [
-                        (data_type::BoolDataType, u8),
                         (data_type::Int8DataType, i8),
                         (data_type::Int16DataType, i16),
                         (data_type::Int32DataType, i32),

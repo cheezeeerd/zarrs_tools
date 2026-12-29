@@ -157,6 +157,11 @@ pub enum TypeErasedNdarray {
 // Type conversion helpers
 // ============================================================================
 
+/// Test for zero without narrowing to u8, which would lose fractions and multiples of 256.
+pub(crate) fn as_bool<T: AsPrimitive<f64>>(value: T) -> bool {
+    value.as_() != 0.0
+}
+
 /// Convert `Vec<S>` to `Vec<T>`. No-op if types are identical.
 #[inline]
 fn convert_vec<S, T>(vec: Vec<S>) -> Vec<T>
@@ -216,6 +221,24 @@ where
     f32: AsPrimitive<T>,
     f64: AsPrimitive<T>,
 {
+    if array.data_type().is::<data_type::BoolDataType>() {
+        let start = Instant::now();
+        let elements: Vec<bool> = array.retrieve_array_subset(subset)?;
+        let read = start.elapsed();
+        let start = Instant::now();
+        let converted = elements
+            .into_par_iter()
+            .map(|v| u8::from(v).as_())
+            .collect();
+        return Ok((
+            converted,
+            RetrieveTiming {
+                read,
+                convert: start.elapsed(),
+            },
+        ));
+    }
+
     macro_rules! retrieve_and_convert {
         ([$( ( $dt_type:ty, $rust_type:ty ) ),* ]) => {
             {
@@ -237,7 +260,6 @@ where
     }
 
     retrieve_and_convert!([
-        (data_type::BoolDataType, u8),
         (data_type::Int8DataType, i8),
         (data_type::Int16DataType, i16),
         (data_type::Int32DataType, i32),
@@ -304,6 +326,11 @@ where
     T: AsPrimitive<f32>,
     T: AsPrimitive<f64>,
 {
+    if dt.is::<data_type::BoolDataType>() {
+        let converted: Vec<bool> = elements.into_par_iter().map(as_bool).collect();
+        return Ok(converted.into_array_bytes(dt)?);
+    }
+
     macro_rules! convert {
         ([$( ( $dt_type:ty, $rust_type:ty ) ),* ]) => {
             {
@@ -317,7 +344,6 @@ where
     }
 
     convert!([
-        (data_type::BoolDataType, u8),
         (data_type::Int8DataType, i8),
         (data_type::Int16DataType, i16),
         (data_type::Int32DataType, i32),
@@ -355,6 +381,21 @@ where
     f32: AsPrimitive<T>,
     f64: AsPrimitive<T>,
 {
+    if array.data_type().is::<data_type::BoolDataType>() {
+        let start = Instant::now();
+        let elements: ndarray::ArrayD<bool> = array.retrieve_array_subset(subset)?;
+        let read = start.elapsed();
+        let start = Instant::now();
+        let converted = elements.mapv(|v| u8::from(v).as_());
+        return Ok((
+            converted,
+            RetrieveTiming {
+                read,
+                convert: start.elapsed(),
+            },
+        ));
+    }
+
     macro_rules! retrieve_and_convert {
         ([$( ( $dt_type:ty, $rust_type:ty ) ),* ]) => {
             {
@@ -376,7 +417,6 @@ where
     }
 
     retrieve_and_convert!([
-        (data_type::BoolDataType, u8),
         (data_type::Int8DataType, i8),
         (data_type::Int16DataType, i16),
         (data_type::Int32DataType, i32),
@@ -415,6 +455,18 @@ where
     T: AsPrimitive<f32>,
     T: AsPrimitive<f64>,
 {
+    if array.data_type().is::<data_type::BoolDataType>() {
+        let start = Instant::now();
+        let converted = elements.mapv(as_bool);
+        let convert = start.elapsed();
+        let start = Instant::now();
+        array.store_array_subset(subset, converted)?;
+        return Ok(StoreTiming {
+            convert,
+            write: start.elapsed(),
+        });
+    }
+
     macro_rules! convert_and_store {
         ([$( ( $dt_type:ty, $rust_type:ty ) ),* ]) => {
             {
@@ -436,7 +488,6 @@ where
     }
 
     convert_and_store!([
-        (data_type::BoolDataType, u8),
         (data_type::Int8DataType, i8),
         (data_type::Int16DataType, i16),
         (data_type::Int32DataType, i32),

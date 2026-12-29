@@ -19,6 +19,10 @@ cargo install zarrs_tools
 ## Usage
 See the [`zarrs_reencode` CLI reference](cli/zarrs_reencode.md), or run `zarrs_reencode --help`.
 
+With `--data-type bool`, zero becomes `false` and every other numeric value, including NaN, becomes `true`.
+Converting a boolean array to a numeric type gives 0 for `false` and 1 for `true`.
+The same conversion applies to the fill value unless you supply `--fill-value`.
+
 ## Example
 Reencode `array.zarr` (`uint16`) with:
  - a chunk shape of [32, 32, 32],
