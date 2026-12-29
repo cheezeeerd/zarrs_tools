@@ -498,29 +498,27 @@ pub fn get_array_builder_reencode<TStorage: ?Sized>(
 ) -> zarrs::array::ArrayBuilder {
     let codecs = array.codecs();
     let array_to_bytes_codec = codecs.array_to_bytes_codec();
+    let input_chunk_shape = || {
+        array
+            .chunk_shape(&vec![0; array.dimensionality()])
+            .unwrap()
+            .into_iter()
+            .map(NonZeroU64::get)
+            .collect::<Vec<_>>()
+    };
     let (
         chunk_shape,
         shard_shape,
         array_to_array_codecs,
         array_array_to_bytes_codec,
         bytes_to_bytes_codecs,
-    ) = if array_to_bytes_codec
-        .as_any()
-        .downcast_ref::<ShardingCodec>()
-        .is_some()
-    {
+    ) = if array.is_sharded() {
         let sharding_configuration = array_to_bytes_codec
             .configuration_v3(&CodecMetadataOptions::default())
             .unwrap();
         // println!("{sharding_configuration:#?}");
         let chunk_shape: Vec<u64> =
             serde_json::from_value(sharding_configuration["chunk_shape"].clone()).unwrap();
-        let shard_shape = array
-            .chunk_shape(&vec![0; chunk_shape.len()])
-            .unwrap()
-            .iter()
-            .map(|i| i.get())
-            .collect::<Vec<_>>();
         let codecs: Vec<MetadataV3> =
             serde_json::from_value(sharding_configuration["codecs"].clone()).unwrap();
         let codec_chain = CodecChain::from_metadata(&codecs).unwrap();
@@ -528,67 +526,46 @@ pub fn get_array_builder_reencode<TStorage: ?Sized>(
         let array_to_bytes_codec = codec_chain.array_to_bytes_codec().clone();
         let bytes_to_bytes_codecs = codec_chain.bytes_to_bytes_codecs().to_vec();
         (
-            chunk_shape,
-            if encoding_args.ignore_input_sharding {
-                None
-            } else {
-                Some(shard_shape)
-            },
+            Some(chunk_shape),
+            (!encoding_args.ignore_input_sharding).then(input_chunk_shape),
             array_to_array_codecs,
             array_to_bytes_codec,
             bytes_to_bytes_codecs,
         )
     } else {
-        let chunk_shape = array.chunk_grid_shape().to_vec();
-        let shard_shape = None;
         let array_to_array_codecs = array.codecs().array_to_array_codecs().to_vec();
         let array_to_bytes_codec = array.codecs().array_to_bytes_codec().clone();
         let bytes_to_bytes_codecs = array.codecs().bytes_to_bytes_codecs().to_vec();
         (
-            chunk_shape,
-            shard_shape,
+            None,
+            None,
             array_to_array_codecs,
             array_to_bytes_codec,
             bytes_to_bytes_codecs,
         )
     };
 
-    // Chunk shape override
+    // A zero size spans the output axis. Empty axes still need a positive chunk size.
+    let output_shape = array_shape.as_deref().unwrap_or_else(|| array.shape());
     let chunk_shape = encoding_args
         .chunk_shape
         .as_ref()
         .map(|chunk_shape| {
-            std::iter::zip(chunk_shape.as_slice(), array.shape())
-                .map(|(&c, &a)| if c == 0 { a } else { c })
+            std::iter::zip(chunk_shape.as_slice(), output_shape)
+                .map(|(&c, &a)| if c == 0 { a.max(1) } else { c })
                 .collect::<Vec<_>>()
         })
-        .unwrap_or(chunk_shape);
+        .or(chunk_shape);
 
-    // Shard shape override
-    // Set the shard shape to the array shape where it is 0, otherwise make it <= array shape
-    let shard_shape: Option<Vec<u64>> =
-        encoding_args
-            .shard_shape
-            .as_ref()
-            .map_or(shard_shape, |shard_shape| {
-                let shard_shape = std::iter::zip(shard_shape, array.shape())
-                    .map(|(&s, &a)| if s == 0 { a } else { std::cmp::min(s, a) })
-                    .collect::<Vec<_>>();
-                Some(shard_shape)
-            });
-
-    // Ensure shard shape is a multiple of the chunk shape
-    let shard_shape: Option<Vec<u64>> = shard_shape.clone().map_or(shard_shape, |shard_shape| {
-        let shard_shape = std::iter::zip(shard_shape.as_slice(), chunk_shape.as_slice())
-            .map(|(s, c)| {
-                // the shard shape must be a multiple of the chunk shape
-                s.next_multiple_of(*c)
-            })
-            .collect::<Vec<_>>();
-        Some(shard_shape)
-    });
-
-    // println!("{chunk_shape:?} {shard_shape:?}");
+    let shard_shape = encoding_args
+        .shard_shape
+        .as_ref()
+        .map(|shard_shape| {
+            std::iter::zip(shard_shape, output_shape)
+                .map(|(&s, &a)| if s == 0 { a.max(1) } else { s.min(a.max(1)) })
+                .collect::<Vec<_>>()
+        })
+        .or(shard_shape);
 
     // Get array to array codecs
     let array_to_array_codecs = encoding_args.array_to_array_codecs.clone().map_or(
@@ -688,6 +665,11 @@ pub fn get_array_builder_reencode<TStorage: ?Sized>(
     }
 
     if let Some(shard_shape) = shard_shape {
+        // When adding sharding, keep the input chunks inside the new shards.
+        let chunk_shape = chunk_shape.unwrap_or_else(input_chunk_shape);
+        let shard_shape = std::iter::zip(shard_shape, &chunk_shape)
+            .map(|(s, c)| s.next_multiple_of(*c))
+            .collect::<Vec<_>>();
         array_builder.chunk_grid_metadata(shard_shape);
         let index_codecs = Arc::new(CodecChain::new(
             vec![],
@@ -712,6 +694,9 @@ pub fn get_array_builder_reencode<TStorage: ?Sized>(
         )));
         array_builder.bytes_to_bytes_codecs(vec![]);
     } else {
+        if let Some(chunk_shape) = chunk_shape {
+            array_builder.chunk_grid_metadata(chunk_shape);
+        }
         array_builder.array_to_array_codecs(array_to_array_codecs);
         array_builder.array_to_bytes_codec(array_to_bytes_codec);
         array_builder.bytes_to_bytes_codecs(bytes_to_bytes_codecs);
