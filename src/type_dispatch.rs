@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use num_traits::AsPrimitive;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use zarrs::{
-    array::{data_type, Array, ArrayError, ArraySubset, DataType},
+    array::{data_type, Array, ArrayBytes, ArrayError, ArraySubset, DataType, IntoArrayBytes},
     storage::{ReadableStorageTraits, ReadableWritableStorageTraits},
 };
 
@@ -276,27 +276,47 @@ where
     T: AsPrimitive<f32>,
     T: AsPrimitive<f64>,
 {
-    macro_rules! convert_and_store {
+    let start = Instant::now();
+    let bytes = convert_for_store(array.data_type(), elements)?;
+    let convert = start.elapsed();
+
+    let start = Instant::now();
+    array.store_array_subset(subset, bytes)?;
+    Ok(StoreTiming {
+        convert,
+        write: start.elapsed(),
+    })
+}
+
+fn convert_for_store<T>(dt: &DataType, elements: Vec<T>) -> Result<ArrayBytes<'static>, ArrayError>
+where
+    T: Copy + Send + Sync + 'static,
+    T: AsPrimitive<u8>,
+    T: AsPrimitive<i8>,
+    T: AsPrimitive<i16>,
+    T: AsPrimitive<i32>,
+    T: AsPrimitive<i64>,
+    T: AsPrimitive<u16>,
+    T: AsPrimitive<u32>,
+    T: AsPrimitive<u64>,
+    T: AsPrimitive<half::f16>,
+    T: AsPrimitive<half::bf16>,
+    T: AsPrimitive<f32>,
+    T: AsPrimitive<f64>,
+{
+    macro_rules! convert {
         ([$( ( $dt_type:ty, $rust_type:ty ) ),* ]) => {
             {
-                let dt = array.data_type();
                 $(if dt.is::<$dt_type>() {
-                    let start = Instant::now();
                     let converted: Vec<$rust_type> = convert_vec(elements);
-                    let convert = start.elapsed();
-
-                    let start = Instant::now();
-                    array.store_array_subset(subset, converted)?;
-                    let write = start.elapsed();
-
-                    return Ok(StoreTiming { convert, write });
+                    return Ok(converted.into_array_bytes(dt)?);
                 })*
                 Err(unsupported_data_type_error(dt))
             }
         };
     }
 
-    convert_and_store!([
+    convert!([
         (data_type::BoolDataType, u8),
         (data_type::Int8DataType, i8),
         (data_type::Int16DataType, i16),
@@ -499,74 +519,50 @@ where
     TStorageIn: ReadableStorageTraits + ?Sized + 'static,
     TStorageOut: ReadableWritableStorageTraits + ?Sized + 'static,
 {
-    if input.data_type() == output.data_type() {
-        // No conversion needed, use raw bytes
-        let start = Instant::now();
-        let bytes = input.retrieve_array_subset::<zarrs::array::ArrayBytes>(subset)?;
-        let read = start.elapsed();
-
-        let start = Instant::now();
-        output.store_array_subset(subset, bytes)?;
-        let write = start.elapsed();
-
-        Ok(ConversionTiming {
-            read,
-            process: Duration::ZERO,
-            write,
-        })
-    } else {
-        // Convert through an intermediate type
-        match IntermediateType::for_conversion(input.data_type(), output.data_type()) {
-            IntermediateType::F32 => retrieve_convert_store::<f32, _, _>(input, output, subset),
-            IntermediateType::F64 => retrieve_convert_store::<f64, _, _>(input, output, subset),
-            IntermediateType::I32 => retrieve_convert_store::<i32, _, _>(input, output, subset),
-            IntermediateType::I64 => retrieve_convert_store::<i64, _, _>(input, output, subset),
-            IntermediateType::U32 => retrieve_convert_store::<u32, _, _>(input, output, subset),
-            IntermediateType::U64 => retrieve_convert_store::<u64, _, _>(input, output, subset),
-        }
-    }
+    let (bytes, timing) = retrieve_converted(input, output.data_type(), subset)?;
+    let start = Instant::now();
+    output.store_array_subset(subset, bytes)?;
+    Ok(ConversionTiming {
+        read: timing.read,
+        process: timing.convert,
+        write: start.elapsed(),
+    })
 }
 
-/// Helper function that retrieves, converts, and stores with timing aggregation.
-fn retrieve_convert_store<T, TStorageIn, TStorageOut>(
-    input: &Array<TStorageIn>,
-    output: &Array<TStorageOut>,
+/// Retrieve the bytes expected after the data type conversion, before encoding.
+pub(crate) fn retrieve_converted<TStorage: ReadableStorageTraits + ?Sized + 'static>(
+    input: &Array<TStorage>,
+    output_type: &DataType,
     subset: &ArraySubset,
-) -> Result<ConversionTiming, ArrayError>
-where
-    T: Copy + Send + Sync + 'static,
-    TStorageIn: ReadableStorageTraits + ?Sized + 'static,
-    TStorageOut: ReadableWritableStorageTraits + ?Sized + 'static,
-    u8: AsPrimitive<T>,
-    i8: AsPrimitive<T>,
-    i16: AsPrimitive<T>,
-    i32: AsPrimitive<T>,
-    i64: AsPrimitive<T>,
-    u16: AsPrimitive<T>,
-    u32: AsPrimitive<T>,
-    u64: AsPrimitive<T>,
-    half::f16: AsPrimitive<T>,
-    half::bf16: AsPrimitive<T>,
-    f32: AsPrimitive<T>,
-    f64: AsPrimitive<T>,
-    T: AsPrimitive<u8>,
-    T: AsPrimitive<i8>,
-    T: AsPrimitive<i16>,
-    T: AsPrimitive<i32>,
-    T: AsPrimitive<i64>,
-    T: AsPrimitive<u16>,
-    T: AsPrimitive<u32>,
-    T: AsPrimitive<u64>,
-    T: AsPrimitive<half::f16>,
-    T: AsPrimitive<half::bf16>,
-    T: AsPrimitive<f32>,
-    T: AsPrimitive<f64>,
-{
-    let (elements, retrieve_timing) = retrieve_as::<T, _>(input, subset)?;
-    let store_timing = store_from(output, subset, elements)?;
-    Ok(ConversionTiming {
-        read: retrieve_timing.read,
-        process: retrieve_timing.convert + store_timing.convert,
-        write: store_timing.write,
-    })
+) -> Result<(ArrayBytes<'static>, RetrieveTiming), ArrayError> {
+    if input.data_type() == output_type {
+        let start = Instant::now();
+        let bytes = input.retrieve_array_subset(subset)?;
+        return Ok((
+            bytes,
+            RetrieveTiming {
+                read: start.elapsed(),
+                convert: Duration::ZERO,
+            },
+        ));
+    }
+
+    macro_rules! retrieve {
+        ($t:ty) => {{
+            let (elements, mut timing) = retrieve_as::<$t, _>(input, subset)?;
+            let start = Instant::now();
+            let bytes = convert_for_store(output_type, elements)?;
+            timing.convert += start.elapsed();
+            Ok((bytes, timing))
+        }};
+    }
+
+    match IntermediateType::for_conversion(input.data_type(), output_type) {
+        IntermediateType::F32 => retrieve!(f32),
+        IntermediateType::F64 => retrieve!(f64),
+        IntermediateType::I32 => retrieve!(i32),
+        IntermediateType::I64 => retrieve!(i64),
+        IntermediateType::U32 => retrieve!(u32),
+        IntermediateType::U64 => retrieve!(u64),
+    }
 }
